@@ -763,7 +763,7 @@ pub fn derive(lib: &Library, tech: &Tech, top: usize) -> (Library, Vec<String>) 
     }
     let order = (0..cells.len()).collect();
     let (name, dbu_um) = (lib.name.clone(), lib.dbu_um);
-    (Library { name, dbu_um, cells, by_name, order, tops: vec![top_new], warnings: vec![] }, notes)
+    (Library { name, dbu_um, cells, by_name, order, tops: vec![top_new], warnings: vec![], truncated: false }, notes)
 }
 
 /// Extent of the accepted layers in every cell.

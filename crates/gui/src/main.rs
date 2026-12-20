@@ -22,7 +22,10 @@ use litho_core::session::{OpenOpts, Session};
 use litho_core::tech::Kind;
 use litho_core::walk::{Camera, View2};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 const BG: [u8; 3] = [20, 23, 28];
 const CUT: Color32 = Color32::from_rgb(255, 214, 64);
@@ -89,6 +92,7 @@ fn main() -> eframe::Result {
                 play,
                 map: None,
                 masks_open: false,
+                auto_reload: true,
             };
             if let Some(f) = file {
                 app.load(f, OpenOpts { layermap, ..Default::default() }, &cc.egui_ctx);
@@ -147,8 +151,64 @@ enum Grab {
 }
 
 enum Done {
-    Opened(Box<anyhow::Result<Session>>),
+    /// A layout, and the state of its file when reading began; `None` for the examples.
+    Opened(Box<anyhow::Result<Session>>, Option<Stamp>),
+    Reloaded(Box<anyhow::Result<Session>>),
     Message(anyhow::Result<String>),
+}
+
+/// Size and last change of a file, to notice when it is saved again.
+type Stamp = Option<(u64, SystemTime)>;
+
+fn stamp(p: &Path) -> Stamp {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// How often the open file is looked at.
+const WATCH_EVERY: Duration = Duration::from_millis(400);
+
+/// Looks at the open file from a background thread and wakes the interface once it has
+/// changed and then stayed the same for one look, so that a file being written is read
+/// after the writer has finished. Stops when dropped.
+struct Watch {
+    rx: Receiver<()>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Watch {
+    fn new(path: PathBuf, seen: Stamp, ctx: egui::Context) -> Watch {
+        let (tx, rx) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = stop.clone();
+        std::thread::spawn(move || {
+            let (mut seen, mut last) = (seen, seen);
+            while !quit.load(Ordering::Relaxed) {
+                std::thread::sleep(WATCH_EVERY);
+                let now = stamp(&path);
+                // A missing file is between a delete and a new write; wait for it.
+                if now.is_some() && now == last && now != seen {
+                    seen = now;
+                    if tx.send(()).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+                last = now;
+            }
+        });
+        Watch { rx, stop }
+    }
+    /// Has the file changed since the last call?
+    fn changed(&self) -> bool {
+        self.rx.try_iter().count() > 0
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 /// The realistic view tilts from lying back to facing down, never right over, degrees,
@@ -269,6 +329,10 @@ struct Doc {
     mini: Option<(String, egui::TextureHandle)>,
     /// Size of the top view in points.
     pane: (f64, f64),
+    /// Watches the file on disk; `None` for the built-in examples.
+    watch: Option<Watch>,
+    /// The file changed on disk and has not been read again yet.
+    stale: bool,
 }
 
 /// Editable layer assignment.
@@ -320,6 +384,8 @@ struct App {
     play: Option<Play>,
     map: Option<MapEditor>,
     masks_open: bool,
+    /// Read the open file again whenever it changes on disk.
+    auto_reload: bool,
 }
 
 fn rgb(c: [u8; 3]) -> Color32 {
@@ -369,6 +435,8 @@ impl Doc {
             trench: 0.35,
             mini: None,
             pane: (600.0, 400.0),
+            watch: None,
+            stale: false,
             s,
         }
     }
@@ -415,11 +483,26 @@ impl App {
     fn load_example(&mut self, i: usize, ctx: &egui::Context) {
         let (title, _, _, name, data) = EXAMPLES[i];
         self.status = format!("Opening the example {title} ...");
-        self.run(ctx, move || Done::Opened(Box::new(litho_core::gds::Library::parse(data).and_then(|lib| Session::from_library(name.into(), lib, &OpenOpts::default())))));
+        self.run(ctx, move || Done::Opened(Box::new(litho_core::gds::Library::parse(data).and_then(|lib| Session::from_library(name.into(), lib, &OpenOpts::default()))), None));
     }
     fn load(&mut self, path: PathBuf, o: OpenOpts, ctx: &egui::Context) {
         self.status = format!("Opening {} ...", path.display());
-        self.run(ctx, move || Done::Opened(Box::new(Session::open(path, &o))));
+        self.run(ctx, move || {
+            // Taken first: a change during the read is then noticed and read again.
+            let seen = stamp(&path);
+            Done::Opened(Box::new(Session::open(path, &o)), Some(seen))
+        });
+    }
+    /// Reads the open file again, keeping the view, the process stack and its settings.
+    fn reload(&mut self, ctx: &egui::Context) {
+        let Some(d) = &mut self.doc else { return };
+        if d.watch.is_none() || self.job.is_some() {
+            return;
+        }
+        d.stale = false;
+        self.status = format!("Reloading {} ...", file_name(&d.s.path));
+        let r = d.s.reloader();
+        self.run(ctx, move || Done::Reloaded(Box::new(r.run())));
     }
     /// Runs slow work in the background and wakes the interface when it finishes.
     fn run(&mut self, ctx: &egui::Context, f: impl FnOnce() -> Done + Send + 'static) {
@@ -432,7 +515,7 @@ impl App {
         });
         self.job = Some(rx);
     }
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.job else { return };
         let done = match rx.try_recv() {
             Ok(d) => d,
@@ -441,7 +524,7 @@ impl App {
         };
         self.job = None;
         match done {
-            Done::Opened(r) => match *r {
+            Done::Opened(r, seen) => match *r {
                 Ok(s) => {
                     self.status = s.notes.join("; ");
                     self.gpu.reset(&s.scene);
@@ -463,9 +546,30 @@ impl App {
                     }
                     // Without a matching process, the first step is to say what the layers are.
                     self.map = (d.s.recognised < 0.3).then(|| MapEditor::new(&d.s));
+                    d.watch = seen.map(|seen| Watch::new(d.s.path.clone(), seen, ctx.clone()));
                     self.doc = Some(d);
                 }
                 Err(e) => self.error = Some(format!("{e:#}")),
+            },
+            Done::Reloaded(r) => match (*r, &mut self.doc) {
+                (Ok(s), Some(d)) => {
+                    // Only a different cell moves the view; edits to the same one keep it.
+                    let moved = s.lib.cells[s.top].name != d.s.lib.cells[d.s.top].name;
+                    let mut msg = vec![format!("Reloaded {}", file_name(&s.path))];
+                    msg.extend(s.notes.iter().cloned());
+                    self.status = msg.join("; ");
+                    d.s = s;
+                    d.flat = d.s.flat_polys();
+                    d.picked.clear();
+                    (d.real, d.real_job) = (None, None);
+                    if moved {
+                        d.reset_view();
+                    }
+                    self.refresh();
+                }
+                // The old version stays; the next save is read again.
+                (Err(e), Some(_)) => self.status = format!("Could not reload, showing the previous version: {e:#}"),
+                _ => {}
             },
             Done::Message(Ok(m)) => self.status = m,
             Done::Message(Err(e)) => self.error = Some(format!("{e:#}")),
@@ -647,6 +751,13 @@ impl App {
                         self.load_example(i, &ctx);
                     }
                 }
+            });
+            let watched = self.doc.as_ref().is_some_and(|d| d.watch.is_some());
+            ui.add_enabled_ui(watched, |ui| {
+                if ui.button("Reload").on_hover_text("Read the file again, keeping the view and the layer settings (F5)").clicked() {
+                    self.reload(&ctx);
+                }
+                ui.checkbox(&mut self.auto_reload, "Auto").on_hover_text("Reload whenever the file is saved, for example from KLayout or a place-and-route flow");
             });
             ui.add_enabled_ui(has, |ui| {
                 ui.menu_button("Export", |ui| {
@@ -1850,7 +1961,13 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.poll();
+        self.poll(&ctx);
+        if let Some(d) = &mut self.doc {
+            d.stale |= d.watch.as_ref().is_some_and(|w| w.changed());
+        }
+        if self.auto_reload && self.doc.as_ref().is_some_and(|d| d.stale) {
+            self.reload(&ctx);
+        }
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
             let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
             match (&self.doc, ext.as_str()) {
@@ -1884,6 +2001,13 @@ impl eframe::App for App {
                         count(d.flat),
                         count((self.p2.tris + self.p3.tris) as f64)
                     ));
+                    ui.separator();
+                }
+                if !self.auto_reload && self.doc.as_ref().is_some_and(|d| d.stale) {
+                    ui.colored_label(CUT, "The file has changed on disk.");
+                    if ui.small_button("Reload").clicked() {
+                        self.reload(&ctx);
+                    }
                     ui.separator();
                 }
                 ui.add(egui::Label::new(&self.status).truncate());
@@ -1978,6 +2102,9 @@ impl App {
             if hit(Key::X) {
                 d.cut3d = !d.cut3d;
             }
+        }
+        if hit(Key::F5) {
+            self.reload(ctx);
         }
     }
     fn screenshot(&mut self, ctx: &egui::Context) {

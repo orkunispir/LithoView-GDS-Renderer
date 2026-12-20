@@ -98,6 +98,8 @@ pub struct Library {
     pub order: Vec<usize>,
     pub tops: Vec<usize>,
     pub warnings: Vec<String>,
+    /// The file stops before ENDLIB: it was cut off, or is still being written.
+    pub truncated: bool,
 }
 
 struct RawRef {
@@ -184,12 +186,29 @@ impl Library {
         // SAFETY: the map is read-only and dropped before returning. Another process
         // truncating the file during the parse is the usual mmap caveat.
         let map = unsafe { memmap2::Mmap::map(&f)? };
-        if map.starts_with(&[0x1f, 0x8b]) {
+        Library::decode(path, &map)
+    }
+
+    /// Like [`Library::open`], but copies the file into memory first. Use it when another
+    /// program may be writing the file, as a mapped file that shrinks during the parse can
+    /// end the process.
+    pub fn read(path: impl AsRef<Path>) -> Result<Library> {
+        let path = path.as_ref();
+        let data = std::fs::read(path).with_context(|| format!("cannot open {}", path.display()))?;
+        if data.is_empty() {
+            bail!("{} is empty", path.display());
+        }
+        Library::decode(path, &data)
+    }
+
+    /// Parses a file's bytes, gzipped or not.
+    fn decode(path: &Path, data: &[u8]) -> Result<Library> {
+        if data.starts_with(&[0x1f, 0x8b]) {
             let mut v = Vec::new();
-            std::io::Read::read_to_end(&mut flate2::read::MultiGzDecoder::new(&map[..]), &mut v)?;
+            std::io::Read::read_to_end(&mut flate2::read::MultiGzDecoder::new(data), &mut v)?;
             return Library::parse(&v);
         }
-        Library::parse(&map).with_context(|| format!("cannot read {}", path.display()))
+        Library::parse(data).with_context(|| format!("cannot read {}", path.display()))
     }
 
     pub fn parse(data: &[u8]) -> Result<Library> {
@@ -226,6 +245,7 @@ impl Library {
             }
         }
         if !ended {
+            lib.truncated = true;
             lib.warnings.push("file ends before ENDLIB; it may be truncated".into());
         }
         let parsed: Vec<(Cell, Vec<RawRef>, usize)> =

@@ -41,6 +41,7 @@ Started without a file, it offers two built-in examples to try:
 | List shapes at a point | Click in the top view. Esc closes the list |
 | Change thickness, colour, visibility | Layer panel. Double-click a name to isolate a layer. The *…* button at the end of a row sets the sidewall angle and etch depth; it shows the angle when the walls are not vertical. *Walls > Typical angles* sets all at once: metals 5°, poly 2° and MiM 3° narrower at the top, contacts and vias 3° wider at the top (etched holes), silicon vertical. These are round values inside published ranges, not data for a specific process |
 | Use another process | *Process > Load layer map*, or drop the file on the window. *Edit layer assignment* sets layers by hand |
+| Follow your edits | The file is read again each time it is saved, for example from KLayout or a place-and-route flow. The view, the cut, the open cell and the layer settings stay. A file that is still being written is left until it is complete; until then the previous version stays on screen. *Auto* turns this off, *Reload* (F5) reads the file by hand |
 
 ![Exploded view of the OTA: wells, devices and each metal over a labelled plane](docs/exploded.png)
 

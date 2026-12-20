@@ -120,6 +120,24 @@ impl Session {
         Session { path, scene, lib, top, names, sizes, recognised, notes }
     }
 
+    /// Reads the file again after it changed on disk. The process stack is kept with every
+    /// change made to it (mapping, thicknesses, colours, visibility), and so is the open
+    /// cell while the file still has it; otherwise the largest top cell opens. A file that
+    /// stops before ENDLIB is refused, as it is most likely still being written.
+    pub fn reload(&self) -> Result<Session> {
+        self.reloader().run()
+    }
+
+    /// What [`Session::reload`] needs, to run it on another thread.
+    pub fn reloader(&self) -> Reload {
+        Reload {
+            path: self.path.clone(),
+            tech: self.scene.tech.clone(),
+            names: self.names.clone(),
+            cell: self.lib.cells[self.top].name.clone(),
+        }
+    }
+
     /// Rebuilds the scene after the layer mapping or the process changed.
     pub fn set_tech(&mut self, tech: Tech) -> Result<()> {
         tech.validate()?;
@@ -351,6 +369,33 @@ impl Session {
 }
 
 /// Parses `x0,y0,x1,y1`.
+/// A pending [`Session::reload`].
+pub struct Reload {
+    path: PathBuf,
+    tech: Tech,
+    names: Vec<MapEntry>,
+    cell: String,
+}
+
+impl Reload {
+    pub fn run(self) -> Result<Session> {
+        let lib = Library::read(&self.path)?;
+        if lib.truncated {
+            bail!("{} ends before ENDLIB; it may still be being written", self.path.display());
+        }
+        let mut notes = lib.warnings.clone();
+        let top = match lib.top(Some(&self.cell)) {
+            Ok(t) => t,
+            Err(_) => {
+                let t = lib.top(None)?;
+                notes.push(format!("the cell {} is gone; showing {}", self.cell, lib.cells[t].name));
+                t
+            }
+        };
+        Ok(Session::assemble(self.path, Arc::new(lib), self.tech, top, self.names, notes))
+    }
+}
+
 pub fn parse_region(s: &str) -> Result<[f64; 4]> {
     let v: Vec<f64> = s
         .split(',')
@@ -450,6 +495,33 @@ mod tests {
 
     fn demo(nx: u32, ny: u32) -> Session {
         Session::from_library("demo.gds".into(), demo::array(nx, ny), &OpenOpts::default()).unwrap()
+    }
+
+    #[test]
+    fn reload_reads_the_new_file_and_keeps_the_stack() {
+        let dir = std::env::temp_dir().join(format!("lithoview-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("demo.gds");
+        std::fs::write(&path, crate::gds::write::library(&demo::array(16, 16))).unwrap();
+        let mut s = Session::open(&path, &OpenOpts::default()).unwrap();
+        s.set_thickness("met1", 1.25).unwrap();
+        let m1 = s.scene.tech.index("met1").unwrap();
+        s.scene.tech.layers[m1].visible = false;
+        s.scene.tech.layers[m1].color = "#123456".into();
+        let before = s.flat_polys();
+
+        std::fs::write(&path, crate::gds::write::library(&demo::array(32, 32))).unwrap();
+        let r = s.reload().unwrap();
+        assert!(r.flat_polys() > before, "the new contents are read");
+        let l = &r.scene.tech.layers[r.scene.tech.index("met1").unwrap()];
+        assert_eq!((l.thickness, l.visible, l.color.as_str()), (1.25, false, "#123456"));
+        assert_eq!(r.lib.cells[r.top].name, s.lib.cells[s.top].name);
+
+        // A file caught half-written fails to load; the caller keeps the old session.
+        let full = crate::gds::write::library(&demo::array(32, 32));
+        std::fs::write(&path, &full[..full.len() / 2]).unwrap();
+        assert!(s.reload().is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
